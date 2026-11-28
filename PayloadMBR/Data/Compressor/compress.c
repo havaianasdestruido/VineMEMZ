@@ -8,6 +8,20 @@
 #define LMIN 4
 #define LMAX 32767
 
+#define WINDOW 32768
+#define HASH_BITS 15
+#define HASH_SIZE (1 << HASH_BITS)
+
+/* One chain per 4 byte prefix. Matches shorter than LMIN are never written to
+ * the output, so positions with a different prefix can not influence it. */
+static int head[HASH_SIZE];
+static int prev[BUFFER_SIZE];
+
+static int hash4(const unsigned char *p) {
+	unsigned int v = ((unsigned int)p[0] << 24) | ((unsigned int)p[1] << 16) | ((unsigned int)p[2] << 8) | p[3];
+	return (v * 2654435761u) >> (32 - HASH_BITS);
+}
+
 int main(int argc, char **argv) {
 	if (argc != 3) {
 		fprintf(stderr, "Usage: compress [input file] [output file]\n");
@@ -43,27 +57,58 @@ int main(int argc, char **argv) {
 	int bi = 0;
 	
 	int pos = 0;
+	int inserted = 0;
+	int i;
+
+	for (i = 0; i < HASH_SIZE; i++)
+		head[i] = -1;
+
 	while (pos < fsize) {
-		unsigned short l = 0, ml = 0;
-		int p = 0, mp = 0;
+		int ml = 0, mp = 0;
 		
-		for (; p < pos; p++) {
-			if (buf[p] == buf[pos+l] && l < LMAX) {
-				l++;
-			} else {
-				if (l >= ml && (pos - p + l) < 32768) {
-					ml = l;
-					mp = p;
-				}
+		/* Index every position left of pos exactly once, so that the set of
+		 * candidates is the same one the exhaustive scan used. */
+		for (; inserted < pos; inserted++) {
+			if (inserted + 3 < BUFFER_SIZE) {
+				int h = hash4(buf + inserted);
 				
-				p -= l;
-				l = 0;
+				prev[inserted] = head[h];
+				head[h] = inserted;
 			}
 		}
-
-		if (l >= ml && (pos - p + l) < 32768) {
-			ml = l;
-			mp = p;
+		
+		/* Only positions sharing the first 4 bytes can hold a match of at least
+		 * LMIN bytes. The chain runs from the newest position to the oldest one,
+		 * and on equal lengths the newest start wins, just like the scan did. */
+		if (pos + 3 < BUFFER_SIZE) {
+			int p = head[hash4(buf + pos)];
+			
+			for (; p >= 0 && (pos - p) < WINDOW; p = prev[p]) {
+				int l = 0;
+				int cap = pos - p;
+				
+				if (cap > LMAX)
+					cap = LMAX;
+				
+				/* Can not get longer than the best match found so far. */
+				if (cap <= ml)
+					continue;
+				
+				/* A mismatch right behind the best match rules this one out. */
+				if (ml > 0 && buf[p + ml] != buf[pos + ml])
+					continue;
+				
+				while (l < cap && buf[p + l] == buf[pos + l])
+					l++;
+				
+				if (l > ml) {
+					ml = l;
+					mp = p;
+					
+					if (ml == LMAX)
+						break;
+				}
+			}
 		}
 
 		if (ml >= LMIN) {
@@ -81,7 +126,8 @@ int main(int argc, char **argv) {
 				bs += bx;
 			}
 			
-			unsigned short mp2 = (pos - mp + ml);
+			/* mp is the start of the match, so the offset is pos - mp */
+			unsigned short mp2 = (pos - mp);
 			
 			if (ml < 64) {
 				char ml2 = ml;
